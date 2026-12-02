@@ -2,7 +2,7 @@ import { randomBytes, pbkdf2Sync } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { stdin, stderr } from "node:process";
 if (!stdin.isTTY) throw new Error("Use an interactive terminal.");
-stderr.write("Initial admin password (12+ characters, hidden): ");
+stderr.write("Shared password (letters and digits, up to 10 characters, hidden): ");
 stdin.setRawMode(true);
 stdin.setEncoding("utf8");
 let password = "";
@@ -19,11 +19,10 @@ try {
   if (!stdin.destroyed) stdin.setRawMode(false);
   stderr.write("\n");
 }
-if (password.length < 12 || password.length > 256)
-  throw new Error("Use 12–256 characters.");
+if (!/^(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9]{2,10}$/.test(password))
+  throw new Error("Use up to 10 letters and digits, including both.");
 const salt = randomBytes(16);
 const user = {
-  admin: true,
   salt: salt.toString("hex"),
   hash: pbkdf2Sync(password, salt, 100000, 32, "sha256").toString("hex"),
   sign: randomBytes(32).toString("hex"),

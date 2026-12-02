@@ -1,5 +1,6 @@
 import { page, css, client } from "./ui.mjs";
 
+const ACCOUNT = "admin";
 const MAX = 20_000_000;
 const DAY = 86400;
 const enc = new TextEncoder();
@@ -84,7 +85,7 @@ async function session(req, bucket) {
     )?.[1] || "";
   const [name, exp, sig] = val.split(".");
   if (
-    !/^[a-zA-Z0-9_-]{2,40}$/.test(name) ||
+    name !== ACCOUNT ||
     !/^\d{10}$/.test(exp) ||
     +exp <= Date.now() / 1000 ||
     !/^[0-9a-f]{64}$/.test(sig)
@@ -101,7 +102,7 @@ async function session(req, bucket) {
     ))
   )
     return null;
-  return { name, admin: user.admin === true };
+  return { name };
 }
 async function input(req) {
   const reader = req.body?.getReader();
@@ -134,8 +135,7 @@ async function login(req, env) {
   if (!success) fail(429, "尝试过于频繁，请稍后再试");
   const { name, password } = await input(req);
   if (
-    typeof name !== "string" ||
-    !/^[a-zA-Z0-9_-]{2,40}$/.test(name) ||
+    name !== ACCOUNT ||
     typeof password !== "string" ||
     password.length > 256
   )
@@ -291,61 +291,6 @@ async function route(req, env) {
   if (method === "GET" && p === "/api/me") return json(user);
   if (method === "POST" && p === "/api/logout")
     return json({}, 200, { "Set-Cookie": cookie("", 0) });
-  if (method === "POST" && p === "/api/accounts") {
-    if (!user.admin) fail(403, "仅管理员可创建账号");
-    const { name, password } = await input(req);
-    if (
-      typeof name !== "string" ||
-      !/^[A-Za-z0-9_-]{2,40}$/.test(name) ||
-      typeof password !== "string" ||
-      password.length < 12 ||
-      password.length > 256
-    )
-      fail(400, "账号用 2–40 位英文、数字、下划线或短横线；密码至少 12 位");
-    const salt = random(),
-      obj = {
-        salt,
-        hash: await passwordHash(password, salt),
-        sign: random(),
-        admin: false,
-      };
-    if (
-      !(await b.put("accounts/" + name, JSON.stringify(obj), {
-        onlyIf: { etagDoesNotMatch: "*" },
-      }))
-    )
-      fail(409, "账号名已存在");
-    return json({}, 201);
-  }
-  if (method === "POST" && p === "/api/password") {
-    const { current, password } = await input(req);
-    if (
-      typeof current !== "string" ||
-      typeof password !== "string" ||
-      password.length < 12 ||
-      password.length > 256
-    )
-      fail(400, "新密码须为 12–256 位");
-    const obj = await b.get("accounts/" + user.name);
-    const u = await obj.json();
-    if (
-      !crypto.subtle.timingSafeEqual(
-        unhex(await passwordHash(current, u.salt)),
-        unhex(u.hash),
-      )
-    )
-      fail(403, "当前密码错误");
-    u.salt = random();
-    u.hash = await passwordHash(password, u.salt);
-    u.sign = random();
-    if (
-      !(await b.put("accounts/" + user.name, JSON.stringify(u), {
-        onlyIf: { etagMatches: obj.etag },
-      }))
-    )
-      fail(409, "账号已变更，请重新登录");
-    return json({}, 200, { "Set-Cookie": cookie("", 0) });
-  }
   if (p === "/api/list" && method === "GET") {
     const dir = pathKey(url.searchParams.get("dir"), true),
       prefix = "files/" + (dir ? dir + "/" : "");
