@@ -122,6 +122,7 @@ export const page = `<!doctype html>
       <div class="toolbar">
         <nav id="crumb" class="crumb" aria-label="当前路径"></nav>
         <div class="toolbar-actions">
+          <a id="province-shared" class="btn btn-tonal" hidden>省级资料</a>
           <button id="assign-city" class="btn btn-tonal" type="button" hidden>归入城市</button>
           <button id="tb-folder" class="btn btn-tonal" type="button" title="在当前目录新建文件夹">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
@@ -1767,6 +1768,9 @@ function browserApp() {
   const join = (path, name) => (path ? path + "/" : "") + name;
   const levelNames = ["省份", "城市", "商场项目"];
   function syncDirectoryActions() {
+    const shared = $("province-shared");
+    shared.hidden = !activeDir?.sharedFolder;
+    if (!shared.hidden) shared.href = folderUrl(join(activeDir.path, activeDir.sharedFolder));
     const label = activeDir?.label;
     const canCreate = activeDir && !activeDir.pendingList;
     for (const id of ["tb-folder", "act-folder"]) {
@@ -2679,7 +2683,7 @@ function browserApp() {
       location.replace(folderUrl(entry.redirect));
       return;
     }
-    const inProject = parts.length >= 3;
+    const inProject = parts.length >= 3 || entry.shared === true;
     const folders = new Set(entry.folders), files = [], thumbs = {};
     if (entry.storage !== null) {
       let cursor = "";
@@ -2693,9 +2697,10 @@ function browserApp() {
       } while (cursor);
     }
     activeDir = { path, storage: entry.storage, inProject,
-      label: levelNames[parts.length] || "文件夹",
+      sharedFolder: entry.sharedFolder,
+      label: entry.shared ? "文件夹" : levelNames[parts.length] || "文件夹",
       pendingList: parts.length === 2 && parts[1] === "待归类",
-      canAssign: parts.length === 3,
+      canAssign: !entry.shared && parts.length === 3,
     };
     currentFolders = [...folders];
     currentFiles = files;

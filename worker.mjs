@@ -1,6 +1,6 @@
 import { page, css, client } from "./ui.mjs";
 
-import { fail, pathKey, directory, createEntry, checkProjectTarget } from "./catalog.mjs";
+import { fail, pathKey, directory, movedPath, createEntry, checkProjectTarget } from "./catalog.mjs";
 
 const ACCOUNT = "admin";
 const MAX = 20_000_000;
@@ -328,7 +328,7 @@ async function route(req, env) {
     return json(await createEntry(b, path, assignCity), 201);
   }
   if (p === "/api/list" && method === "GET") {
-    const dir = pathKey(url.searchParams.get("dir"), true),
+    const dir = await movedPath(b, pathKey(url.searchParams.get("dir"), true)),
       cursorParam = url.searchParams.get("cursor") || undefined,
       prefix = "files/" + (dir ? dir + "/" : "");
     const o = await b.list({
@@ -365,7 +365,7 @@ async function route(req, env) {
           name: f.key.slice(prefix.length),
           size: Number(f.customMetadata?.originalSize ?? f.size),
           user: f.customMetadata?.uploader || "",
-          date: f.uploaded,
+          date: f.customMetadata?.originalUploaded ?? f.uploaded,
           chunked: Boolean(f.customMetadata?.blockId),
         })),
       ...(thumbs ? { thumbs } : {}),
@@ -386,7 +386,7 @@ async function route(req, env) {
       return json({ key }, 201);
     }
     if (method === "DELETE") {
-      const key = pathKey(url.searchParams.get("key"));
+      const key = await movedPath(b, pathKey(url.searchParams.get("key")), !["GET", "HEAD"].includes(method));
       await checkProjectTarget(b, key);
       const prefix = "files/" + key + "/";
       const toDelete = [];
@@ -424,7 +424,7 @@ async function route(req, env) {
     }
   }
   if (p === "/api/thumb") {
-    const key = pathKey(url.searchParams.get("key"));
+    const key = await movedPath(b, pathKey(url.searchParams.get("key")), !["GET", "HEAD"].includes(method));
     if (method === "GET" || method === "HEAD") {
       const obj =
         method === "HEAD"
@@ -458,7 +458,7 @@ async function route(req, env) {
     }
   }
   if (p === "/api/file") {
-    const key = pathKey(url.searchParams.get("key"));
+    const key = await movedPath(b, pathKey(url.searchParams.get("key")), !["GET", "HEAD"].includes(method));
     if (method === "GET" || method === "HEAD")
       return sendFile(req, b, key, url.searchParams.has("download"));
     if (method === "PUT") {
@@ -537,6 +537,8 @@ async function route(req, env) {
         parts: String(count),
         originalSize: String(s.originalSize),
       };
+      await movedPath(b, s.key, true);
+      await checkPathConflicts(b, s.key);
       const result = await b.put("files/" + s.key, "", {
         onlyIf: { etagDoesNotMatch: "*" },
         customMetadata: m,

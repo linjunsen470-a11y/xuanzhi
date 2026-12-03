@@ -135,3 +135,37 @@ test("moving a project preserves its compressed file blocks and rejects name con
   assert.equal(response.headers.get("Content-Encoding"), "gzip");
   assert.equal(await response.text(), "same-block");
 });
+
+test("physical city folders and provincial material stay distinct and old file links resolve", async () => {
+  const { bucket, request, list, create } = await fixture();
+  const file = "山东省/泰安市/示例广场/报告.txt";
+  await bucket.put("files/" + file, "report");
+  await bucket.put("files/山东省/省级资料/周报/一月.txt", "monthly");
+  await bucket.put("redirects/旧选址", JSON.stringify({ "": "山东省", "示例": "山东省/泰安市/示例广场" }));
+  await bucket.put("catalog/山东省", JSON.stringify({ cities: ["泰安市"], shared: "省级资料",
+    projects: [{ name: "示例广场", city: "泰安市", folder: "泰安市/示例广场" }] }));
+  assert.deepEqual((await list("山东省")).folders, ["泰安市"]);
+  assert.equal((await list("山东省")).sharedFolder, "省级资料");
+  assert.equal((await list("山东省/省级资料/周报")).shared, true);
+  assert.equal((await list("旧选址/示例", true)).redirect, "山东省/泰安市/示例广场");
+  assert.equal(await (await request("/api/file?key=旧选址/示例/报告.txt")).text(), "report");
+  assert.equal((await request("/api/folder?key=山东省/泰安市/示例广场", "DELETE")).status, 404);
+  assert.equal((await request("/api/file?key=旧选址/示例/报告.txt", "DELETE")).status, 409);
+  assert.equal((await create("山东省/待归类/泰安市", "临沂市")).status, 409);
+  assert.equal((await create("山东省/待归类/省级资料", "临沂市")).status, 409);
+  assert.equal((await create("山东省/泰安市/示例广场", "济南市")).status, 201);
+  assert.equal((await list("旧选址/示例", true)).redirect, "山东省/济南市/示例广场");
+});
+
+test("multipart finalization rechecks folder conflicts", async () => {
+  const { create, list, request } = await fixture();
+  await create("北京"); await create("北京/北京市"); await create("北京/北京市/测试");
+  const room = (await list("北京/北京市/测试")).storage;
+  const key = room + "/图纸";
+  const start = await request("/api/uploads", "POST", JSON.stringify({ key, originalSize: 20_000_001, packedSize: 3 }));
+  const { id } = await start.json();
+  assert.equal((await request("/api/part?id=" + id + "&i=0", "PUT", "abc")).status, 201);
+  assert.equal((await request("/api/folder", "POST", JSON.stringify({ key }))).status, 201);
+  assert.equal((await request("/api/finish?id=" + id, "POST", "{}")).status, 409);
+  assert.equal((await request("/api/file?key=" + key)).status, 404);
+});
