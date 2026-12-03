@@ -1,5 +1,7 @@
 import { page, css, client } from "./ui.mjs";
 
+import { fail, pathKey, directory, createEntry, checkProjectTarget } from "./catalog.mjs";
+
 const ACCOUNT = "admin";
 const MAX = 20_000_000;
 const DAY = 86400;
@@ -17,9 +19,6 @@ const json = (value, status = 200, headers = {}) =>
     "Content-Type": "application/json; charset=utf-8",
     ...headers,
   });
-function fail(status, message) {
-  throw Object.assign(new Error(message), { status });
-}
 const hex = (bytes) =>
   Array.from(new Uint8Array(bytes), (n) =>
     n.toString(16).padStart(2, "0"),
@@ -32,18 +31,6 @@ const cookie = (value, age) =>
   value +
   "; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
   age;
-function pathKey(s, folder = false) {
-  if (folder && !s) return "";
-  if (
-    !s ||
-    enc.encode(s).length > 900 ||
-    s
-      .split("/")
-      .some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f\x7f]/.test(p))
-  )
-    fail(400, "目录或文件名无效");
-  return s;
-}
 async function record(bucket, key) {
   const obj = await bucket.get(key);
   return obj ? obj.json() : null;
@@ -332,6 +319,14 @@ async function route(req, env) {
   if (method === "GET" && p === "/api/me") return json(user);
   if (method === "POST" && p === "/api/logout")
     return json({}, 200, { "Set-Cookie": cookie("", 0) });
+  if (p === "/api/catalog" && method === "GET") {
+    const path = pathKey(url.searchParams.get("dir"), true, 2048);
+    return json(await directory(b, path, url.searchParams.has("legacy")));
+  }
+  if (p === "/api/catalog" && method === "POST") {
+    const { path, assignCity } = await input(req);
+    return json(await createEntry(b, path, assignCity), 201);
+  }
   if (p === "/api/list" && method === "GET") {
     const dir = pathKey(url.searchParams.get("dir"), true),
       cursorParam = url.searchParams.get("cursor") || undefined,
@@ -381,6 +376,7 @@ async function route(req, env) {
     if (method === "POST") {
       const { key: rawKey } = await input(req);
       const key = pathKey(typeof rawKey === "string" ? rawKey : "");
+      await checkProjectTarget(b, key);
       await checkPathConflicts(b, key, true);
       const obj = await b.put("files/" + key + "/", "", {
         onlyIf: { etagDoesNotMatch: "*" },
@@ -391,6 +387,7 @@ async function route(req, env) {
     }
     if (method === "DELETE") {
       const key = pathKey(url.searchParams.get("key"));
+      await checkProjectTarget(b, key);
       const prefix = "files/" + key + "/";
       const toDelete = [];
       let found = 0,
@@ -465,6 +462,7 @@ async function route(req, env) {
     if (method === "GET" || method === "HEAD")
       return sendFile(req, b, key, url.searchParams.has("download"));
     if (method === "PUT") {
+      await checkProjectTarget(b, key);
       await checkPathConflicts(b, key, false);
       return putLimited(b, "files/" + key, req, { uploader: user.name });
     }
@@ -484,6 +482,7 @@ async function route(req, env) {
   if (p === "/api/uploads" && method === "POST") {
     const { key, originalSize, packedSize } = await input(req);
     pathKey(key);
+    await checkProjectTarget(b, key);
     if (
       !Number.isSafeInteger(originalSize) ||
       originalSize <= MAX ||

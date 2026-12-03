@@ -105,7 +105,7 @@ export const page = `<!doctype html>
         <div class="side-stats">
           <div class="side-stats-label">当前目录概况</div>
           <div id="dir-stats" class="side-stats-val">加载中…</div>
-          <div class="side-stats-hint">支持拖拽文件到页面直接上传，超 20 MB 文件自动无损压缩分片。</div>
+          <div class="side-stats-hint">进入商场项目后可上传资料，超 20 MB 文件自动无损压缩分片。</div>
         </div>
       </div>
     </aside>
@@ -122,6 +122,7 @@ export const page = `<!doctype html>
       <div class="toolbar">
         <nav id="crumb" class="crumb" aria-label="当前路径"></nav>
         <div class="toolbar-actions">
+          <button id="assign-city" class="btn btn-tonal" type="button" hidden>归入城市</button>
           <button id="tb-folder" class="btn btn-tonal" type="button" title="在当前目录新建文件夹">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
             <span>新建文件夹</span>
@@ -177,7 +178,7 @@ export const page = `<!doctype html>
   <form id="folder-form" class="modal-body" method="dialog">
     <h2 id="folder-dialog-title" class="modal-title">新建文件夹</h2>
     <label class="field">
-      <span>文件夹名称</span>
+      <span id="folder-label">文件夹名称</span>
       <input id="folder-name" name="name" required maxlength="120" autocomplete="off" placeholder="例如：西溪地块、航拍视频">
     </label>
     <p id="folder-err" class="inline-err" role="alert" hidden></p>
@@ -1499,6 +1500,8 @@ function browserApp() {
     uploadBusy = false,
     viewMode = localStorage.getItem("xz_view") === "list" ? "list" : "grid",
     sortMode = localStorage.getItem("xz_sort") || "name",
+    activeDir = null,
+    assigning = false,
     currentFolders = [],
     currentFiles = [],
     currentThumbs = {},
@@ -1753,18 +1756,31 @@ function browserApp() {
     new URLSearchParams(download ? { key, download: "1" } : { key });
   const thumbUrl = (key, ver) =>
     "/api/thumb?" + new URLSearchParams(ver ? { key, v: ver } : { key });
-  const folderUrl = (path) => (path ? "#" + encodeURIComponent(path) : "#");
+  const folderUrl = (path) => (path ? "#/" + encodeURIComponent(path) : "#");
   const dir = () => {
     try {
-      return decodeURIComponent(location.hash.slice(1));
+      return decodeURIComponent(location.hash.replace(/^#\/?/, ""));
     } catch {
       return "";
     }
   };
-  const fullKey = (name) => {
-    const p = dir();
-    return (p ? p + "/" : "") + name;
-  };
+  const join = (path, name) => (path ? path + "/" : "") + name;
+  const levelNames = ["省份", "城市", "商场项目"];
+  function syncDirectoryActions() {
+    const label = activeDir?.label;
+    const canCreate = activeDir && !activeDir.pendingList;
+    for (const id of ["tb-folder", "act-folder"]) {
+      const button = $(id);
+      button.hidden = !canCreate;
+      if (canCreate) {
+        button.title = "新建" + label;
+        button.querySelector("span").textContent = button.title;
+      }
+    }
+    for (const id of ["tb-upload", "act-upload"]) $(id).hidden = !activeDir?.inProject;
+    $("assign-city").hidden = !activeDir?.canAssign;
+    newBtn.disabled = !canCreate;
+  }
 
   function formatSize(bytes) {
     if (!Number.isFinite(bytes) || bytes < 0) return "0\u00a0B";
@@ -1833,6 +1849,8 @@ function browserApp() {
   }
 
   function signedOut() {
+    ++view;
+    activeDir = null;
     resetVideoJobs();
     if (previewDialog.open) previewDialog.close();
     if (folderDialog.open) folderDialog.close();
@@ -2054,7 +2072,7 @@ function browserApp() {
               }
             }
           }
-          if (await uploadThumbBlob(job.key, res.blob)) {
+          if (await uploadThumbBlob(job.key, res.blob) && job.gen === view) {
             currentThumbs[job.name] = String(Date.now());
           }
         })
@@ -2141,15 +2159,14 @@ function browserApp() {
   function updateStats() {
     const totalBytes = currentFiles.reduce((s, f) => s + (f.size || 0), 0);
     const parts = [];
-    if (currentFolders.length) parts.push(currentFolders.length + " 个文件夹");
+    if (currentFolders.length) parts.push(currentFolders.length + " 个" + activeDir.label);
     parts.push(currentFiles.length + " 个文件");
     if (totalBytes > 0) parts.push(formatSize(totalBytes));
     $("dir-stats").textContent = parts.join(" · ");
   }
 
   /* Delete Actions */
-  async function deleteFolder(name) {
-    const key = fullKey(name);
+  async function deleteFolder(name, key) {
     const ok = await askConfirm(
       "删除文件夹？",
       "将永久删除文件夹“" +
@@ -2166,7 +2183,7 @@ function browserApp() {
   }
 
   async function deleteFile(f, fromPreview = false) {
-    const key = fullKey(f.name);
+    const key = f.key;
     const ok = await askConfirm(
       "删除文件？",
       "将永久删除“" + f.name + "”（" + formatSize(f.size) + "），此操作无法撤销。",
@@ -2183,7 +2200,7 @@ function browserApp() {
   function openPreview(file) {
     const idx = previewList.findIndex((x) => x.name === file.name);
     if (idx === -1) {
-      window.open(fileUrl(fullKey(file.name)), "_blank", "noopener");
+      window.open(fileUrl(file.key), "_blank", "noopener");
       return;
     }
     previewIdx = idx;
@@ -2194,7 +2211,7 @@ function browserApp() {
   function renderPreviewSlide() {
     const f = previewList[previewIdx];
     if (!f) return;
-    const key = fullKey(f.name);
+    const key = f.key;
     const kind = kindOf(f.name);
     const url = fileUrl(key);
     const dlUrl = fileUrl(key, true);
@@ -2409,6 +2426,8 @@ function browserApp() {
   }
 
   function renderCurrent() {
+    if (!activeDir) return;
+    const listing = activeDir;
     resetVideoJobs();
     const gen = view;
     const query = searchInput.value.trim().toLowerCase();
@@ -2445,18 +2464,20 @@ function browserApp() {
         };
         empty.append(clearBtn);
       } else {
-        empty.append(el("h2", "", "这个文件夹还是空的"));
-        empty.append(
-          el("p", "", "点击下方按钮新建子文件夹，或直接把图片、视频、PDF 拖拽到这里上传。"),
-        );
+        empty.append(el("h2", "", listing.inProject ? "这个文件夹还是空的" : "暂无" + listing.label));
         const acts = el("div", "empty-actions");
-        const b1 = el("button", "btn btn-tonal", "新建文件夹");
-        b1.type = "button";
-        b1.onclick = () => openFolderDialog();
-        const b2 = el("button", "btn btn-primary", "上传文件");
-        b2.type = "button";
-        b2.onclick = () => picker.click();
-        acts.append(b1, b2);
+        if (!listing.pendingList) {
+          const create = el("button", "btn btn-tonal", "新建" + listing.label);
+          create.type = "button";
+          create.onclick = () => openFolderDialog();
+          acts.append(create);
+        }
+        if (listing.inProject) {
+          const upload = el("button", "btn btn-primary", "上传文件");
+          upload.type = "button";
+          upload.onclick = () => picker.click();
+          acts.append(upload);
+        }
         empty.append(acts);
       }
       content.append(empty);
@@ -2480,12 +2501,13 @@ function browserApp() {
         row.setAttribute("role", "button");
         row.setAttribute("aria-label", "打开文件夹 " + name);
         row.onclick = () => {
-          location.hash = folderUrl(fullKey(name));
+          location.hash = folderUrl(join(listing.path, name));
         };
         row.onkeydown = (e) => {
+          if (e.target !== row) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            location.hash = folderUrl(fullKey(name));
+            location.hash = folderUrl(join(listing.path, name));
           }
         };
         const nameCell = el("div", "list-name-cell");
@@ -2496,18 +2518,18 @@ function browserApp() {
         nameCell.append(thumb, title);
 
         const acts = el("div", "list-actions");
-        acts.append(makeDeleteBtn("删除文件夹 " + name, () => deleteFolder(name)));
+        if (listing.inProject) acts.append(makeDeleteBtn("删除文件夹 " + name, () => deleteFolder(name, join(listing.storage, name))));
         row.append(
           nameCell,
           el("span", "list-meta list-col-date", "—"),
-          el("span", "list-meta", "文件夹"),
+          el("span", "list-meta", listing.label),
           acts,
         );
         wrap.append(row);
       }
 
       for (const f of sortedFiles) {
-        const key = fullKey(f.name);
+        const key = f.key;
         const kind = kindOf(f.name);
         const row = el("div", "list-row");
         row.tabIndex = 0;
@@ -2515,6 +2537,7 @@ function browserApp() {
         row.setAttribute("aria-label", "预览 " + f.name);
         row.onclick = () => openPreview(f);
         row.onkeydown = (e) => {
+          if (e.target !== row) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             openPreview(f);
@@ -2546,21 +2569,19 @@ function browserApp() {
     /* Grid View */
     if (sortedFolders.length) {
       const sec = el("section", "sec-block");
-      const h = el("h2", "sec-head", "文件夹 ");
+      const h = el("h2", "sec-head", listing.label + " ");
       h.append(el("span", "sec-count", "(" + sortedFolders.length + ")"));
       const grid = el("div", "folder-grid");
       for (const name of sortedFolders) {
         const card = el("div", "folder-card");
         const a = el("a", "folder-link");
-        a.href = folderUrl(fullKey(name));
+        a.href = folderUrl(join(listing.path, name));
         a.append(icon("folder", 22));
         const label = el("span", "folder-name", name);
         label.title = name;
         a.append(label);
-        card.append(
-          a,
-          makeDeleteBtn("删除文件夹 " + name, () => deleteFolder(name)),
-        );
+        card.append(a);
+        if (listing.inProject) card.append(makeDeleteBtn("删除文件夹 " + name, () => deleteFolder(name, join(listing.storage, name))));
         grid.append(card);
       }
       sec.append(h, grid);
@@ -2573,7 +2594,7 @@ function browserApp() {
       h.append(el("span", "sec-count", "(" + sortedFiles.length + ")"));
       const grid = el("div", "file-grid");
       for (const f of sortedFiles) {
-        const key = fullKey(f.name);
+        const key = f.key;
         const kind = kindOf(f.name);
         const card = el("article", "file-card");
         card.tabIndex = 0;
@@ -2622,30 +2643,64 @@ function browserApp() {
 
   async function refresh() {
     const gen = ++view;
+    try {
+      await loadDirectory(gen);
+    } catch (err) {
+      if (gen !== view || desk.hidden) return;
+      $("dir-stats").textContent = "加载失败";
+      const retry = el("button", "btn btn-tonal", "重新加载");
+      retry.onclick = () => refresh();
+      const empty = el("div", "empty-state");
+      empty.append(el("p", "", err.message), retry);
+      content.replaceChildren(empty);
+    }
+  }
+
+  async function loadDirectory(gen) {
     const path = dir();
+    const parts = path ? path.split("/") : [];
+    activeDir = null;
+    currentFiles = [];
+    currentFolders = [];
+    previewList = [];
+    if (previewDialog.open) previewDialog.close();
+    if (folderDialog.open) folderDialog.close();
+    resetVideoJobs();
+    syncDirectoryActions();
     renderBreadcrumbs(path);
     closeSidebar();
-    if (!currentFiles.length && !currentFolders.length) renderSkeleton();
-
-    const folders = new Set(),
-      files = [],
-      thumbs = {};
-    let cursor = "";
-    do {
-      const j = await api(
-        "/api/list?" + new URLSearchParams({ dir: path, cursor }),
-      );
-      if (gen !== view) return;
-      for (const d of j.folders) folders.add(d);
-      files.push(...j.files);
-      if (j.thumbs) Object.assign(thumbs, j.thumbs);
-      cursor = j.cursor;
-    } while (cursor);
-
+    renderSkeleton();
+    $("dir-stats").textContent = "加载中…";
+    const params = new URLSearchParams({ dir: path });
+    if (path && !location.hash.startsWith("#/")) params.set("legacy", "1");
+    const entry = await api("/api/catalog?" + params);
     if (gen !== view) return;
+    if (entry.redirect) {
+      location.replace(folderUrl(entry.redirect));
+      return;
+    }
+    const inProject = parts.length >= 3;
+    const folders = new Set(entry.folders), files = [], thumbs = {};
+    if (entry.storage !== null) {
+      let cursor = "";
+      do {
+        const j = await api("/api/list?" + new URLSearchParams({ dir: entry.storage, cursor }));
+        if (gen !== view) return;
+        if (inProject) for (const d of j.folders) folders.add(d);
+        files.push(...j.files.map(f => ({ ...f, key: join(entry.storage, f.name) })));
+        if (j.thumbs) Object.assign(thumbs, j.thumbs);
+        cursor = j.cursor;
+      } while (cursor);
+    }
+    activeDir = { path, storage: entry.storage, inProject,
+      label: levelNames[parts.length] || "文件夹",
+      pendingList: parts.length === 2 && parts[1] === "待归类",
+      canAssign: parts.length === 3,
+    };
     currentFolders = [...folders];
     currentFiles = files;
     currentThumbs = thumbs;
+    syncDirectoryActions();
     updateStats();
     renderCurrent();
   }
@@ -2659,7 +2714,15 @@ function browserApp() {
   }
 
   /* New Folder Modal */
-  function openFolderDialog() {
+  function openFolderDialog(assign = false) {
+    if (!activeDir) return;
+    assigning = assign;
+    const label = assign ? "城市" : activeDir.label;
+    $("folder-dialog-title").textContent = assign ? "将项目归入城市" : "新建" + label;
+    $("folder-label").textContent = label + "名称";
+    folderNameInput.placeholder = { "省份": "例如：浙江省", "城市": "例如：杭州市",
+      "商场项目": "例如：万象城", "文件夹": "例如：现场照片" }[label];
+    $("folder-submit").textContent = assign ? "确认归类" : "创建";
     closeNewMenu();
     closeSidebar();
     folderErr.hidden = true;
@@ -2685,9 +2748,19 @@ function browserApp() {
     submitBtn.disabled = true;
     folderErr.hidden = true;
     try {
-      await post("/api/folder", { key: fullKey(name) });
+      const listing = activeDir;
+      if (!listing) return;
+      if (assigning) {
+        const result = await post("/api/catalog", { path: listing.path, assignCity: name });
+        folderDialog.close();
+        showToast("已归入“" + name + "”");
+        if (activeDir === listing) location.replace(folderUrl(result.path));
+        return;
+      }
+      if (listing.inProject) await post("/api/folder", { key: join(listing.storage, name) });
+      else await post("/api/catalog", { path: join(listing.path, name) });
       folderDialog.close();
-      showToast("已创建文件夹“" + name + "”");
+      showToast("已创建" + listing.label + "“" + name + "”");
       await refresh();
     } catch (err) {
       folderErr.textContent = err.message;
@@ -2696,19 +2769,24 @@ function browserApp() {
       submitBtn.disabled = false;
     }
   };
+  $("assign-city").onclick = () => openFolderDialog(true);
   $("folder-cancel").onclick = () => folderDialog.close();
 
   /* Upload Pipeline with Thumbnail Generation & Floating Tray */
   async function handleFiles(fileList) {
     const files = [...fileList].filter((f) => f && f.name);
     if (!files.length) return;
+    if (!activeDir?.inProject) {
+      showToast("请先进入商场项目再上传");
+      return;
+    }
     if (uploadBusy) {
       showToast("已有上传任务正在进行，请稍候");
       return;
     }
     uploadBusy = true;
     picker.disabled = true;
-    const path = dir();
+    const path = activeDir.storage;
 
     uploadTray.hidden = false;
     trayCollapsed = false;
@@ -2941,6 +3019,7 @@ function browserApp() {
   window.addEventListener("dragenter", (e) => {
     if (desk.hidden || !e.dataTransfer?.types?.includes("Files")) return;
     e.preventDefault();
+    if (!activeDir?.inProject) return;
     dragDepth++;
     dropzone.hidden = false;
   });

@@ -30,7 +30,7 @@ form.append(
   "metadata",
   new Blob([JSON.stringify(metadata)], { type: "application/json" }),
 );
-for (const name of ["worker.mjs", "ui.mjs"]) {
+for (const name of ["worker.mjs", "ui.mjs", "catalog.mjs"]) {
   form.append(
     name,
     new Blob([await readFile(new URL(name, import.meta.url))], {
