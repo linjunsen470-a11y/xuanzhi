@@ -1,5 +1,7 @@
 import { page, css, client } from "./ui.mjs";
 
+import { fail, pathKey, directory, movedPath, createEntry, checkProjectTarget } from "./catalog.mjs";
+
 const ACCOUNT = "admin";
 const MAX = 20_000_000;
 const DAY = 86400;
@@ -17,9 +19,6 @@ const json = (value, status = 200, headers = {}) =>
     "Content-Type": "application/json; charset=utf-8",
     ...headers,
   });
-function fail(status, message) {
-  throw Object.assign(new Error(message), { status });
-}
 const hex = (bytes) =>
   Array.from(new Uint8Array(bytes), (n) =>
     n.toString(16).padStart(2, "0"),
@@ -32,18 +31,6 @@ const cookie = (value, age) =>
   value +
   "; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
   age;
-function pathKey(s, folder = false) {
-  if (folder && !s) return "";
-  if (
-    !s ||
-    enc.encode(s).length > 900 ||
-    s
-      .split("/")
-      .some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f\x7f]/.test(p))
-  )
-    fail(400, "目录或文件名无效");
-  return s;
-}
 async function record(bucket, key) {
   const obj = await bucket.get(key);
   return obj ? obj.json() : null;
@@ -159,17 +146,29 @@ async function login(req, env) {
     "Set-Cookie": cookie(payload + "." + sig, 7 * DAY),
   });
 }
+const THUMB_MAX = 512_000;
 const types = {
   pdf: "application/pdf",
   png: "image/png",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
   mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
   wav: "audio/wav",
   txt: "text/plain; charset=utf-8",
   md: "text/plain; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  json: "application/json; charset=utf-8",
 };
+const thumbTypes = new Set(["image/jpeg", "image/webp", "image/png"]);
 function fileHeaders(key, download) {
   const ext = key.split(".").pop().toLowerCase(),
     name = encodeURIComponent(key.split("/").pop()).replace(/'/g, "%27");
@@ -181,6 +180,33 @@ function fileHeaders(key, download) {
       name,
     "Content-Security-Policy": "sandbox; default-src 'none'",
   };
+}
+async function deleteKeys(bucket, keys) {
+  for (let i = 0; i < keys.length; i += 500) {
+    await bucket.delete(keys.slice(i, i + 500));
+  }
+}
+async function checkPathConflicts(bucket, key, isFolder = false) {
+  const parts = key.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const parent = parts.slice(0, i).join("/");
+    if (await bucket.head("files/" + parent))
+      fail(409, "上级路径存在同名文件");
+  }
+  if (isFolder) {
+    if (await bucket.head("files/" + key)) fail(409, "同名文件已存在");
+    const existing = await bucket.list({
+      prefix: "files/" + key + "/",
+      limit: 1,
+    });
+    if (existing.objects.length) fail(409, "同名文件夹已存在");
+  } else {
+    const existing = await bucket.list({
+      prefix: "files/" + key + "/",
+      limit: 1,
+    });
+    if (existing.objects.length) fail(409, "同名文件夹已存在");
+  }
 }
 async function putLimited(bucket, key, req, meta = {}) {
   const raw = req.headers.get("Content-Length");
@@ -279,60 +305,184 @@ async function route(req, env) {
     return reply(page, 200, {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy":
-        "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     });
   if (method === "GET" && p === "/app.css")
-    return reply(css, 200, { "Content-Type": "text/css" });
+    return reply(css, 200, { "Content-Type": "text/css; charset=utf-8" });
   if (method === "GET" && p === "/app.js")
-    return reply(client, 200, { "Content-Type": "application/javascript" });
+    return reply(client, 200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+    });
   if (method === "POST" && p === "/api/login") return login(req, env);
   const user = await session(req, b);
   if (!user) fail(401, "请登录");
   if (method === "GET" && p === "/api/me") return json(user);
   if (method === "POST" && p === "/api/logout")
     return json({}, 200, { "Set-Cookie": cookie("", 0) });
+  if (p === "/api/catalog" && method === "GET") {
+    const path = pathKey(url.searchParams.get("dir"), true, 2048);
+    return json(await directory(b, path, url.searchParams.has("legacy")));
+  }
+  if (p === "/api/catalog" && method === "POST") {
+    const { path, assignCity } = await input(req);
+    return json(await createEntry(b, path, assignCity), 201);
+  }
   if (p === "/api/list" && method === "GET") {
-    const dir = pathKey(url.searchParams.get("dir"), true),
+    const dir = await movedPath(b, pathKey(url.searchParams.get("dir"), true)),
+      cursorParam = url.searchParams.get("cursor") || undefined,
       prefix = "files/" + (dir ? dir + "/" : "");
     const o = await b.list({
       prefix,
       delimiter: "/",
       limit: 300,
-      cursor: url.searchParams.get("cursor") || undefined,
+      cursor: cursorParam,
       include: ["customMetadata"],
     });
+    let thumbs;
+    if (!cursorParam) {
+      thumbs = {};
+      const tPrefix = "thumbs/" + (dir ? dir + "/" : "");
+      let tCursor;
+      do {
+        const t = await b.list({
+          prefix: tPrefix,
+          delimiter: "/",
+          limit: 1000,
+          cursor: tCursor,
+        });
+        for (const obj of t.objects) {
+          const name = obj.key.slice(tPrefix.length);
+          if (name) thumbs[name] = obj.etag || String(obj.uploaded.getTime());
+        }
+        tCursor = t.truncated ? t.cursor : null;
+      } while (tCursor);
+    }
     return json({
       folders: o.delimitedPrefixes.map((k) => k.slice(prefix.length, -1)),
-      files: o.objects.map((f) => ({
-        name: f.key.slice(prefix.length),
-        size: Number(f.customMetadata?.originalSize ?? f.size),
-        user: f.customMetadata?.uploader || "",
-        date: f.uploaded,
-      })),
+      files: o.objects
+        .filter((f) => f.key !== prefix)
+        .map((f) => ({
+          name: f.key.slice(prefix.length),
+          size: Number(f.customMetadata?.originalSize ?? f.size),
+          user: f.customMetadata?.uploader || "",
+          date: f.customMetadata?.originalUploaded ?? f.uploaded,
+          chunked: Boolean(f.customMetadata?.blockId),
+        })),
+      ...(thumbs ? { thumbs } : {}),
       cursor: o.truncated ? o.cursor : null,
     });
   }
+  if (p === "/api/folder") {
+    if (method === "POST") {
+      const { key: rawKey } = await input(req);
+      const key = pathKey(typeof rawKey === "string" ? rawKey : "");
+      await checkProjectTarget(b, key);
+      await checkPathConflicts(b, key, true);
+      const obj = await b.put("files/" + key + "/", "", {
+        onlyIf: { etagDoesNotMatch: "*" },
+        customMetadata: { uploader: user.name, folder: "1" },
+      });
+      if (!obj) fail(409, "同名文件夹已存在");
+      return json({ key }, 201);
+    }
+    if (method === "DELETE") {
+      const key = await movedPath(b, pathKey(url.searchParams.get("key")), !["GET", "HEAD"].includes(method));
+      await checkProjectTarget(b, key);
+      const prefix = "files/" + key + "/";
+      const toDelete = [];
+      let found = 0,
+        cursor;
+      do {
+        const list = await b.list({
+          prefix,
+          cursor,
+          include: ["customMetadata"],
+        });
+        for (const o of list.objects) {
+          found++;
+          toDelete.push(o.key);
+          const m = o.customMetadata;
+          if (m?.blockId) {
+            for (let i = 0; i < +m.parts; i++)
+              toDelete.push(partKey(m.blockId, i));
+          }
+        }
+        cursor = list.truncated ? list.cursor : null;
+      } while (cursor);
+      if (!found) fail(404, "文件夹不存在");
+      let tCursor;
+      do {
+        const tList = await b.list({
+          prefix: "thumbs/" + key + "/",
+          cursor: tCursor,
+        });
+        for (const o of tList.objects) toDelete.push(o.key);
+        tCursor = tList.truncated ? tList.cursor : null;
+      } while (tCursor);
+      await deleteKeys(b, toDelete);
+      return json({ deleted: found });
+    }
+  }
+  if (p === "/api/thumb") {
+    const key = await movedPath(b, pathKey(url.searchParams.get("key")), !["GET", "HEAD"].includes(method));
+    if (method === "GET" || method === "HEAD") {
+      const obj =
+        method === "HEAD"
+          ? await b.head("thumbs/" + key)
+          : await b.get("thumbs/" + key);
+      if (!obj) fail(404, "缩略图不存在");
+      return reply(method === "HEAD" ? null : obj.body, 200, {
+        "Content-Type": obj.httpMetadata?.contentType || "image/jpeg",
+        "Content-Length": String(obj.size),
+        "Cache-Control": "private, max-age=86400",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+      });
+    }
+    if (method === "PUT") {
+      const raw = req.headers.get("Content-Length");
+      if (raw === null || !/^\d+$/.test(raw) || +raw <= 0)
+        fail(411, "缺少缩略图长度");
+      if (+raw > THUMB_MAX) fail(413, "缩略图不能超过 500 KB");
+      const contentType = (req.headers.get("Content-Type") || "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      if (!thumbTypes.has(contentType)) fail(415, "缩略图格式无效");
+      if (!(await b.head("files/" + key))) fail(404, "文件不存在");
+      const obj = await b.put("thumbs/" + key, req.body || new Uint8Array(), {
+        onlyIf: { etagDoesNotMatch: "*" },
+        httpMetadata: { contentType },
+        customMetadata: { uploader: user.name },
+      });
+      return json({ ok: true }, obj ? 201 : 200);
+    }
+  }
   if (p === "/api/file") {
-    const key = pathKey(url.searchParams.get("key"));
+    const key = await movedPath(b, pathKey(url.searchParams.get("key")), !["GET", "HEAD"].includes(method));
     if (method === "GET" || method === "HEAD")
       return sendFile(req, b, key, url.searchParams.has("download"));
-    if (method === "PUT")
+    if (method === "PUT") {
+      await checkProjectTarget(b, key);
+      await checkPathConflicts(b, key, false);
       return putLimited(b, "files/" + key, req, { uploader: user.name });
+    }
     if (method === "DELETE") {
       const obj = await b.head("files/" + key);
       if (!obj) fail(404, "文件不存在");
-      await b.delete("files/" + key);
+      const toDelete = ["files/" + key, "thumbs/" + key];
       const m = obj.customMetadata;
-      if (m?.blockId)
-        await b.delete(
-          Array.from({ length: +m.parts }, (_, i) => partKey(m.blockId, i)),
-        );
+      if (m?.blockId) {
+        for (let i = 0; i < +m.parts; i++)
+          toDelete.push(partKey(m.blockId, i));
+      }
+      await deleteKeys(b, toDelete);
       return json({});
     }
   }
   if (p === "/api/uploads" && method === "POST") {
     const { key, originalSize, packedSize } = await input(req);
     pathKey(key);
+    await checkProjectTarget(b, key);
     if (
       !Number.isSafeInteger(originalSize) ||
       originalSize <= MAX ||
@@ -341,6 +491,7 @@ async function route(req, env) {
       packedSize > MAX * 256
     )
       fail(400, "压缩文件大小无效");
+    await checkPathConflicts(b, key, false);
     if (await b.head("files/" + key)) fail(409, "同名文件已存在");
     const id = random();
     await b.put(
@@ -386,6 +537,8 @@ async function route(req, env) {
         parts: String(count),
         originalSize: String(s.originalSize),
       };
+      await movedPath(b, s.key, true);
+      await checkPathConflicts(b, s.key);
       const result = await b.put("files/" + s.key, "", {
         onlyIf: { etagDoesNotMatch: "*" },
         customMetadata: m,
